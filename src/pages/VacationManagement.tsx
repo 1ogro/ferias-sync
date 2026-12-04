@@ -14,6 +14,8 @@ import { VacationTableRow } from "@/components/VacationTableRow";
 import { VacationDetailsDrawer } from "@/components/VacationDetailsDrawer";
 
 import { TeamCapacityDashboard } from "@/components/TeamCapacityDashboard";
+import { CalendarSyncDialog } from "@/components/CalendarSyncDialog";
+import { CalendarPlus } from "lucide-react";
 import { ApprovedVacationsExecutiveView } from "@/components/ApprovedVacationsExecutiveView";
 import { ActiveAbsencesDashboard } from "@/components/ActiveAbsencesDashboard";
 import { ActiveAbsencesBanner } from "@/components/ActiveAbsencesBanner";
@@ -107,6 +109,7 @@ const VacationManagement = () => {
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
   const [editDialogOpen, setEditDialogOpen] = useState(false);
+  const [calendarSyncOpen, setCalendarSyncOpen] = useState(false);
   const [balanceDialogOpen, setBalanceDialogOpen] = useState(false);
   const [selectedPerson, setSelectedPerson] = useState<VacationData | null>(null);
   const [contractDate, setContractDate] = useState("");
@@ -1392,6 +1395,11 @@ const VacationManagement = () => {
                 : 'Gerencie férias, licenças médicas e capacidade de times'}
             </p>
           </div>
+          <Button variant="outline" onClick={() => setCalendarSyncOpen(true)}>
+            <CalendarPlus className="h-4 w-4 mr-2" />
+            Sincronizar calendário
+          </Button>
+          <CalendarSyncDialog open={calendarSyncOpen} onOpenChange={setCalendarSyncOpen} />
         </div>
 
         <ActiveAbsencesBanner

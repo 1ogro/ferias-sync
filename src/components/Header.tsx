@@ -3,10 +3,11 @@ import { Badge } from "@/components/ui/badge";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Calendar, Menu, Bell, User, Users, Settings, LogOut, Shield, Sparkles, LifeBuoy } from "lucide-react";
+import { Calendar, CalendarPlus, Menu, Bell, User, Users, Settings, LogOut, Shield, Sparkles, LifeBuoy } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
 import { ProfileModal } from "./ProfileModal";
+import { CalendarSyncDialog } from "./CalendarSyncDialog";
 import { useState, useEffect, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 
@@ -18,6 +19,7 @@ export const Header = ({ showNavigation = true }: HeaderProps) => {
   const location = useLocation();
   const { person, signOut, user, loading, profileChecked } = useAuth();
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [isCalendarSyncOpen, setIsCalendarSyncOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [activeAbsencesCount, setActiveAbsencesCount] = useState(0);
   const [pendingInboxCount, setPendingInboxCount] = useState(0);
@@ -295,6 +297,10 @@ export const Header = ({ showNavigation = true }: HeaderProps) => {
                     <User className="mr-2 h-4 w-4" />
                     <span>Perfil</span>
                   </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setIsCalendarSyncOpen(true)}>
+                    <CalendarPlus className="mr-2 h-4 w-4" />
+                    <span>Sincronizar calendário</span>
+                  </DropdownMenuItem>
                   <DropdownMenuItem asChild>
                     <Link to={person?.papel === 'GESTOR' || person?.papel === 'DIRETOR' ? '/onboarding/gestor' : '/onboarding/colaborador'}>
                       <LifeBuoy className="mr-2 h-4 w-4" />
@@ -323,6 +329,7 @@ export const Header = ({ showNavigation = true }: HeaderProps) => {
         open={isProfileModalOpen} 
         onOpenChange={setIsProfileModalOpen} 
       />
+      <CalendarSyncDialog open={isCalendarSyncOpen} onOpenChange={setIsCalendarSyncOpen} />
     </>
   );
 };

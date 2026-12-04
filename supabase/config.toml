@@ -71,3 +71,6 @@ verify_jwt = false
 
 [functions.feedback-collection-reminders]
 verify_jwt = false
+
+[functions.calendar-feed]
+verify_jwt = false
