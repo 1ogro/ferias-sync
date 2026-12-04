@@ -99,6 +99,51 @@ export type Database = {
           },
         ]
       }
+      calendar_sync_tokens: {
+        Row: {
+          access_count: number
+          created_at: string
+          id: string
+          include_pending: boolean
+          last_accessed_at: string | null
+          person_id: string
+          scope: string
+          token: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          access_count?: number
+          created_at?: string
+          id?: string
+          include_pending?: boolean
+          last_accessed_at?: string | null
+          person_id: string
+          scope?: string
+          token?: string
+          updated_at?: string
+        }
+        Update: {
+          access_count?: number
+          created_at?: string
+          id?: string
+          include_pending?: boolean
+          last_accessed_at?: string | null
+          person_id?: string
+          scope?: string
+          token?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "calendar_sync_tokens_person_id_fkey"
+            columns: ["person_id"]
+            isOneToOne: false
+            referencedRelation: "people"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       data_change_requests: {
         Row: {
           changes: NonNullable<Json>
@@ -2073,6 +2118,10 @@ export type Database = {
         }
         Returns: string
       }
+      calendar_scope_allowed: {
+        Args: { _person_id: string; _scope: string }
+        Returns: boolean
+      }
       can_link_profile_to_person: {
         Args: { _person_id: string }
         Returns: boolean
@@ -2226,6 +2275,7 @@ export type Database = {
           nome: string
         }[]
       }
+      get_calendar_feed: { Args: { p_token: string }; Returns: Json }
       get_director_emails: {
         Args: Record<PropertyKey, never>
         Returns: {
@@ -2597,6 +2647,30 @@ export type Database = {
       review_payment_day_change: {
         Args: { p_approve: boolean; p_notes?: string; p_request_id: string }
         Returns: Json
+      }
+      save_calendar_sync: {
+        Args: {
+          p_include_pending?: boolean
+          p_rotate?: boolean
+          p_scope: string
+        }
+        Returns: {
+          access_count: number
+          created_at: string
+          id: string
+          include_pending: boolean
+          last_accessed_at: string | null
+          person_id: string
+          scope: string
+          token: string
+          updated_at: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "calendar_sync_tokens"
+          isOneToOne: true
+          isSetofReturn: false
+        }
       }
       set_contract_data_for_current_user:
         | { Args: { p_date: string; p_model: string }; Returns: undefined }
