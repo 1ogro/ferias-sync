@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { buildRecipientOptions, findSender, multiRecipientError, MULTI_RECIPIENT_MESSAGES, type ActivePerson } from "../_shared/kudos-rules.ts";
 import { pulseEvent, submitPulseResponse } from "./resolve-pulse.ts";
 // Inlined from ../kudos-send/lib.ts to keep the function self-contained
 // (cross-function relative imports don't bundle on deploy).
@@ -894,14 +895,10 @@ serve(async (req) => {
         } catch (e: any) {
           console.warn("[biscoito_submit] sender lookup failed:", e?.message || e);
         }
-        if (category !== "delivery") {
-          errors["kudo_cat_block"] = "Enviar para vários colegas só é permitido na categoria Entrega 🚀.";
-        }
-        if (!["GESTOR", "GERENTE", "DIRETOR"].includes(senderPapel ?? "")) {
-          errors["kudo_to_multi_block"] = "Apenas gestores e diretores podem enviar para vários colegas.";
-        }
-        if (toRawAll.length > 10) {
-          errors["kudo_to_multi_block"] = "Máximo de 10 colegas por envio.";
+        // Trabalho em equipe: todos; Entrega: só a liderança; limite de 10
+        const multiError = multiRecipientError(category, senderPapel, toRawAll.length);
+        if (multiError) {
+          errors[multiError === "category" ? "kudo_cat_block" : "kudo_to_multi_block"] = MULTI_RECIPIENT_MESSAGES[multiError];
         }
       }
 
@@ -1456,92 +1453,36 @@ serve(async (req) => {
         const slackUserId = payload.user.id;
         const originChannelId = payload.channel?.id || null;
 
-        // Lista todos os membros do Slack — mesma regra do /biscoito
-        const slackMembers = await listAllSlackMembers();
-
+        // Só perfis ativos do app entram na lista — mesma regra do /biscoito
         const { data: peopleRows } = await supabase
           .from("people")
-          .select("id, nome, email")
+          .select("id, nome, email, email_pessoal, slack_user_id, papel")
           .eq("ativo", true);
+        const activePeople = (peopleRows || []) as ActivePerson[];
 
-        const emailToPerson = new Map<string, { id: string; nome: string }>();
-        const nameToPerson = new Map<string, { id: string; nome: string }>();
-        for (const p of (peopleRows || []) as Array<{ id: string; nome: string; email: string | null }>) {
-          const e = normEmail(p.email);
-          if (e) emailToPerson.set(e, { id: p.id, nome: p.nome });
-          const n = normName(p.nome);
-          if (n && !nameToPerson.has(n)) nameToPerson.set(n, { id: p.id, nome: p.nome });
-        }
-
-        // Sender info para filtrar do select
-        let senderEmail = "";
-        let senderName = "";
-        try {
-          const r = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(slackUserId)}`, {
-            headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}` },
-          });
-          const d = await r.json();
-          if (d.ok) {
-            senderEmail = normEmail(d.user?.profile?.email);
-            senderName = normName(pickDisplayName(d.user || {}));
-          }
-        } catch (e) {
-          console.warn("[give_kudos_open] users.info sender failed:", e);
-        }
-
-        const memberNameCandidates = (m: SlackMember): string[] => {
-          const list = [m.profile?.display_name, m.profile?.real_name, m.real_name, m.name];
-          const out: string[] = [];
-          for (const v of list) {
-            const n = normName(v);
-            if (n && !out.includes(n)) out.push(n);
-          }
-          return out;
-        };
-
-        type Opt = { text: string; value: string; sortKey: string };
-        const opts: Opt[] = [];
-        const seenPersonIds = new Set<string>();
-        const seenSlackIds = new Set<string>();
-
-        for (const m of slackMembers) {
-          if (m.id === slackUserId) continue;
-          const email = normEmail(m.profile?.email);
-          const names = memberNameCandidates(m);
-          if (senderEmail && email && email === senderEmail) continue;
-          if (senderName && names.includes(senderName)) continue;
-
-          let person = email ? emailToPerson.get(email) : undefined;
-          if (!person) {
-            for (const n of names) {
-              const hit = nameToPerson.get(n);
-              if (hit) { person = hit; break; }
+        let sender = findSender(activePeople, { userId: slackUserId });
+        if (!sender) {
+          try {
+            const r = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(slackUserId)}`, {
+              headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}` },
+            });
+            const d = await r.json();
+            if (d.ok) {
+              sender = findSender(activePeople, {
+                userId: slackUserId,
+                email: d.user?.profile?.email,
+                name: pickDisplayName(d.user || {}),
+              });
             }
-          }
-
-          if (person) {
-            if (seenPersonIds.has(person.id)) continue;
-            seenPersonIds.add(person.id);
-            opts.push({ text: person.nome, value: `app:${person.id}`, sortKey: person.nome.toLowerCase() });
-          } else {
-            if (seenSlackIds.has(m.id)) continue;
-            seenSlackIds.add(m.id);
-            const name = pickDisplayName(m);
-            opts.push({ text: name, value: `slack:${m.id}`, sortKey: name.toLowerCase() });
+          } catch (e) {
+            console.warn("[give_kudos_open] users.info sender failed:", e);
           }
         }
-        opts.sort((a, b) => a.sortKey.localeCompare(b.sortKey, "pt"));
 
-        if (opts.length === 0) {
-          // Fallback ao DM-ack: avisa ephemeral se possível
+        const peopleOpts = buildRecipientOptions(activePeople, sender?.id ?? null);
+        if (peopleOpts.length === 0) {
           console.warn("[give_kudos_open] sem opções de destinatários");
         }
-
-        const limited = opts.slice(0, 100);
-        const peopleOpts = limited.map((o) => ({
-          text: { type: "plain_text", text: o.text.slice(0, 75) },
-          value: o.value,
-        }));
 
         const kudosChannel = survey?.kudos_channel?.trim() || "#time";
         const privateMetadata = JSON.stringify({
@@ -1557,7 +1498,7 @@ serve(async (req) => {
             element: {
               type: "static_select",
               action_id: "kudo_to_select",
-              placeholder: { type: "plain_text", text: "Escolha um colega do Slack" },
+              placeholder: { type: "plain_text", text: "Escolha um colega" },
               options: peopleOpts,
             },
           },

@@ -28,6 +28,7 @@ import { WellbeingTeamPanel } from "@/components/pulses/WellbeingTeamPanel";
 import { EngagementSummaryCard } from "@/components/EngagementSummaryCard";
 import { useToast } from "@/hooks/use-toast";
 import { Papel } from "@/lib/types";
+import { canSendToMultiple, MAX_MULTI_RECIPIENTS } from "@/lib/kudosRules";
 import { isManagementLevel, isLeadership, isDirectorOrAdmin as isDirectorOrAdminFn } from "@/lib/utils";
 import { format } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -130,8 +131,6 @@ function LeaderboardCard({
   );
 }
 
-const MAX_MULTI_RECIPIENTS = 10;
-
 function GiveKudosDialog({ personId, fromName, papel }: { personId?: string; fromName?: string; papel?: Papel }) {
   const [open, setOpen] = useState(false);
   const [toIds, setToIds] = useState<string[]>([]);
@@ -146,12 +145,12 @@ function GiveKudosDialog({ personId, fromName, papel }: { personId?: string; fro
   const { toast } = useToast();
 
   const peopleOptions = useMemo(() => people.filter((p) => p.id !== personId), [people, personId]);
-  const canMulti = (papel === Papel.GESTOR || papel === Papel.GERENTE || papel === Papel.DIRETOR) && category === "delivery";
+  const canMulti = canSendToMultiple(category, papel);
 
   // Ao trocar categoria/permissão, mantém apenas o 1º destinatário
   const handleCategoryChange = (v: KudosCategory) => {
     setCategory(v);
-    const newCanMulti = (papel === Papel.GESTOR || papel === Papel.GERENTE || papel === Papel.DIRETOR) && v === "delivery";
+    const newCanMulti = canSendToMultiple(v, papel);
     if (!newCanMulti && toIds.length > 1) setToIds(toIds.slice(0, 1));
   };
 
@@ -233,11 +232,11 @@ function GiveKudosDialog({ personId, fromName, papel }: { personId?: string; fro
                 ))}
               </SelectContent>
             </Select>
-            {(papel === Papel.GESTOR || papel === Papel.GERENTE || papel === Papel.DIRETOR) && (
-              <p className="text-xs text-muted-foreground mt-1">
-                Na categoria <span className="font-medium">Entrega</span> você pode reconhecer até {MAX_MULTI_RECIPIENTS} colegas de uma vez.
-              </p>
-            )}
+            <p className="text-xs text-muted-foreground mt-1">
+              Em <span className="font-medium">Trabalho em equipe</span>
+              {canSendToMultiple("delivery", papel) && <> ou <span className="font-medium">Entrega</span></>}
+              {" "}você pode reconhecer até {MAX_MULTI_RECIPIENTS} colegas de uma vez.
+            </p>
           </div>
 
           <div>

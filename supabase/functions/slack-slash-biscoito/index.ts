@@ -2,6 +2,7 @@
 // Padrão: ack em <3s, abre o modal em background via EdgeRuntime.waitUntil.
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { buildRecipientOptions, findSender, isLeaderRole, MAX_MULTI_RECIPIENTS, type ActivePerson } from "../_shared/kudos-rules.ts";
 
 const SLACK_SIGNING_SECRET = Deno.env.get("SLACK_SIGNING_SECRET")!;
 const SLACK_BOT_TOKEN = Deno.env.get("SLACK_BOT_TOKEN")!;
@@ -110,139 +111,46 @@ async function openModal(opts: {
   try {
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // Lista todos os usuários do Slack (não-bots, ativos)
-    const slackMembers = await listAllSlackMembers();
-    if (slackMembers.length === 0) {
-      await postEphemeral(responseUrl, "⚠️ Não consegui listar os usuários do Slack. Verifique as permissões do app (users:read, users:read.email).");
+    // Só perfis ativos do app entram na lista (membros do Slack sem perfil ativo ficam de fora)
+    const { data: peopleRows, error: peopleError } = await supabase
+      .from("people")
+      .select("id, nome, email, email_pessoal, slack_user_id, papel")
+      .eq("ativo", true);
+    if (peopleError) {
+      console.error("[slash-biscoito] people query failed:", peopleError.message);
+      await postEphemeral(responseUrl, "⚠️ Não consegui carregar a lista de colegas. Tente novamente em instantes.");
       return;
     }
+    const activePeople = (peopleRows || []) as ActivePerson[];
 
-    const normEmail = (v: unknown): string =>
-      typeof v === "string" ? v.trim().toLowerCase() : "";
-    const normName = (v: unknown): string => {
-      if (typeof v !== "string") return "";
-      return v
-        .normalize("NFD")
-        .replace(/\p{Diacritic}/gu, "")
-        .toLowerCase()
-        .replace(/\s+/g, " ")
-        .trim();
-    };
-
-    // Carrega pessoas cadastradas no app
-    const { data: peopleRows } = await supabase
-      .from("people")
-      .select("id, nome, email")
-      .eq("ativo", true);
-
-    const emailToPerson = new Map<string, { id: string; nome: string }>();
-    const nameToPerson = new Map<string, { id: string; nome: string }>();
-    for (const p of (peopleRows || []) as Array<{ id: string; nome: string; email: string | null }>) {
-      const e = normEmail(p.email);
-      if (e) emailToPerson.set(e, { id: p.id, nome: p.nome });
-      const n = normName(p.nome);
-      if (n) {
-        if (nameToPerson.has(n)) {
-          console.warn(`[slash-biscoito] duplicate normalized name in people: "${n}"`);
-        } else {
-          nameToPerson.set(n, { id: p.id, nome: p.nome });
+    // Identifica o remetente para tirá-lo da lista (ID do Slack; se não houver, e-mail/nome)
+    let sender = findSender(activePeople, { userId: slackUserId });
+    if (!sender) {
+      try {
+        const r = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(slackUserId)}`, {
+          headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}` },
+        });
+        const d = await r.json();
+        if (d.ok) {
+          sender = findSender(activePeople, {
+            userId: slackUserId,
+            email: d.user?.profile?.email,
+            name: pickDisplayName(d.user || {}),
+          });
         }
+      } catch (e) {
+        console.warn("[slash-biscoito] users.info sender failed:", e);
       }
     }
+    const senderIsLeader = isLeaderRole(sender?.papel);
 
-    // Descobre email e nome do sender (pode ter múltiplas contas Slack)
-    let senderEmail = "";
-    let senderName = "";
-    try {
-      const r = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(slackUserId)}`, {
-        headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}` },
-      });
-      const d = await r.json();
-      if (d.ok) {
-        senderEmail = normEmail(d.user?.profile?.email);
-        senderName = normName(pickDisplayName(d.user || {}));
-      }
-    } catch (e) {
-      console.warn("[slash-biscoito] users.info sender failed:", e);
-    }
+    const peopleOptions = buildRecipientOptions(activePeople, sender?.id ?? null);
+    console.log(`[slash-biscoito] options:${peopleOptions.length} sender:${sender?.id ?? "unmatched"}`);
 
-    // Papel do remetente no app (para liberar multi-seleção)
-    let senderPapel: string | null = null;
-    if (senderEmail) {
-      const { data: senderPerson } = await supabase
-        .from("people").select("papel").eq("email", senderEmail).eq("ativo", true).maybeSingle();
-      senderPapel = senderPerson?.papel ?? null;
-    }
-    const canMulti = senderPapel === "GESTOR" || senderPapel === "DIRETOR";
-
-    const memberNameCandidates = (m: SlackMember): string[] => {
-      const list = [
-        m.profile?.display_name,
-        m.profile?.real_name,
-        m.real_name,
-        m.name,
-      ];
-      const out: string[] = [];
-      for (const v of list) {
-        const n = normName(v);
-        if (n && !out.includes(n)) out.push(n);
-      }
-      return out;
-    };
-
-    type Opt = { text: string; value: string; sortKey: string };
-    const opts: Opt[] = [];
-    const seenPersonIds = new Set<string>();
-    const seenSlackIds = new Set<string>();
-    let matchedByEmail = 0;
-    let matchedByName = 0;
-    let slackOnly = 0;
-    let noEmailCount = 0;
-
-    for (const m of slackMembers) {
-      if (m.id === slackUserId) continue;
-      const email = normEmail(m.profile?.email);
-      const names = memberNameCandidates(m);
-      if (senderEmail && email && email === senderEmail) continue;
-      if (senderName && names.includes(senderName)) continue;
-
-      let person = email ? emailToPerson.get(email) : undefined;
-      let matchType: "email" | "name" | null = person ? "email" : null;
-      if (!person) {
-        for (const n of names) {
-          const hit = nameToPerson.get(n);
-          if (hit) { person = hit; matchType = "name"; break; }
-        }
-      }
-
-      if (person) {
-        if (seenPersonIds.has(person.id)) continue;
-        seenPersonIds.add(person.id);
-        if (matchType === "email") matchedByEmail++; else matchedByName++;
-        opts.push({ text: person.nome, value: `app:${person.id}`, sortKey: person.nome.toLowerCase() });
-      } else {
-        if (!email) noEmailCount++;
-        if (seenSlackIds.has(m.id)) continue;
-        seenSlackIds.add(m.id);
-        slackOnly++;
-        const name = pickDisplayName(m);
-        opts.push({ text: name, value: `slack:${m.id}`, sortKey: name.toLowerCase() });
-      }
-    }
-    console.log(`[slash-biscoito] matches → email:${matchedByEmail} name:${matchedByName} slack_only:${slackOnly} (no_email:${noEmailCount})`);
-    opts.sort((a, b) => a.sortKey.localeCompare(b.sortKey, "pt"));
-
-    if (opts.length === 0) {
+    if (peopleOptions.length === 0) {
       await postEphemeral(responseUrl, "⚠️ Nenhum colega disponível para receber biscoitos.");
       return;
     }
-
-    // Slack limita 100 options em static_select
-    const limited = opts.slice(0, 100);
-    const peopleOptions = limited.map(o => ({
-      text: { type: "plain_text", text: o.text.slice(0, 75) },
-      value: o.value,
-    }));
 
     const categories = [
       { value: "teamwork", text: "🤝 Trabalho em equipe" },
@@ -266,28 +174,33 @@ async function openModal(opts: {
         {
           type: "input",
           block_id: "kudo_to_block",
-          optional: canMulti, // quando multi está disponível, o campo único vira opcional
+          optional: true, // pode escolher aqui ou no campo de vários colegas
           label: { type: "plain_text", text: "Para quem?" },
           element: {
             type: "static_select",
             action_id: "kudo_to_select",
-            placeholder: { type: "plain_text", text: "Escolha um colega do Slack" },
+            placeholder: { type: "plain_text", text: "Escolha um colega" },
             options: peopleOptions,
           },
         },
-        ...(canMulti ? [{
+        {
           type: "input",
           block_id: "kudo_to_multi_block",
           optional: true,
-          label: { type: "plain_text", text: "Ou vários colegas (só na categoria Entrega, até 10)" },
+          label: {
+            type: "plain_text",
+            text: senderIsLeader
+              ? `Ou vários colegas (até ${MAX_MULTI_RECIPIENTS}, em Trabalho em equipe ou Entrega)`
+              : `Ou vários colegas (até ${MAX_MULTI_RECIPIENTS}, na categoria Trabalho em equipe)`,
+          },
           element: {
             type: "multi_static_select",
             action_id: "kudo_to_multi_select",
             placeholder: { type: "plain_text", text: "Selecione vários colegas" },
-            max_selected_items: 10,
+            max_selected_items: MAX_MULTI_RECIPIENTS,
             options: peopleOptions,
           },
-        }] : []),
+        },
         {
           type: "input",
           block_id: "kudo_cat_block",

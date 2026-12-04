@@ -2,6 +2,7 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { findRecentDuplicate, DEDUP_WINDOW_SECONDS, type KudoLike } from "./lib.ts";
+import { multiRecipientError, MULTI_RECIPIENT_MESSAGES, MAX_MULTI_RECIPIENTS } from "../_shared/kudos-rules.ts";
 
 const SLACK_BOT_TOKEN = Deno.env.get("SLACK_BOT_TOKEN")!;
 const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
@@ -72,8 +73,8 @@ serve(async (req) => {
     if (recipients.length === 0) {
       return new Response(JSON.stringify({ error: "to_person_id(s) required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
-    if (recipients.length > 10) {
-      return new Response(JSON.stringify({ error: "max 10 recipients" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    if (recipients.length > MAX_MULTI_RECIPIENTS) {
+      return new Response(JSON.stringify({ error: MULTI_RECIPIENT_MESSAGES.max }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
     if (!message || typeof message !== "string" || message.length < 1 || message.length > 500) {
       return new Response(JSON.stringify({ error: "message must be 1-500 chars" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
@@ -84,14 +85,10 @@ serve(async (req) => {
 
     const { data: from } = await admin.from("people").select("nome, papel").eq("id", fromPersonId).maybeSingle();
 
-    // Múltiplos destinatários: só GESTOR/GERENTE/DIRETOR e apenas categoria delivery
-    if (recipients.length > 1) {
-      if (category !== "delivery") {
-        return new Response(JSON.stringify({ error: "multi-recipient allowed only for category 'delivery'" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-      }
-      if (!from || !["GESTOR", "GERENTE", "DIRETOR"].includes(from.papel ?? "")) {
-        return new Response(JSON.stringify({ error: "multi-recipient allowed only for GESTOR/GERENTE/DIRETOR" }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-      }
+    // Vários destinatários: Trabalho em equipe para todos; Entrega só para a liderança
+    const multiError = multiRecipientError(category, from?.papel, recipients.length);
+    if (multiError) {
+      return new Response(JSON.stringify({ error: MULTI_RECIPIENT_MESSAGES[multiError] }), { status: multiError === "role" ? 403 : 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
     // Valida destinatários ativos
