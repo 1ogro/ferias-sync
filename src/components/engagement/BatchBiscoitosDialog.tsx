@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useActivePeople, type KudosCategory } from "@/hooks/useEngagement";
@@ -12,6 +12,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Check, Layers, Plus, Trash2 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import { Badge } from "@/components/ui/badge";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
+import { clearDraft, draftHasContent, loadDraft, rowHasContent, saveDraft } from "@/lib/biscoitoDraft";
 
 const categories: Record<KudosCategory, string> = { teamwork: "🤝 Trabalho em equipe", innovation: "💡 Inovação", delivery: "🚀 Entrega", leadership: "🏆 Liderança", customer: "❤️ Foco no cliente" };
 type Row = { key: string; to_person_ids: string[]; category: KudosCategory; message: string; post_to_channel: "#time" | null };
@@ -20,11 +23,30 @@ type Result = { index: number; error?: string; data?: { count: number; deduped_c
 
 export default function BatchBiscoitosDialog({ personId }: { personId: string }) {
   const [open, setOpen] = useState(false);
-  const [rows, setRows] = useState<Row[]>([newRow()]);
+  const [initialDraft] = useState(() => loadDraft(personId));
+  const [rows, setRows] = useState<Row[]>(() => initialDraft?.rows ?? [newRow()]);
+  // Horário do último salvamento; false quando o navegador não permite guardar.
+  const [savedAt, setSavedAt] = useState<string | null | false>(initialDraft?.savedAt ?? null);
+  const firstRender = useRef(true);
   const [summary, setSummary] = useState<string[]>([]);
   const { data: people = [], isLoading, isError } = useActivePeople();
   const options = people.filter((p) => p.id !== personId);
   const qc = useQueryClient();
+  // Salva a cada alteração, para sobreviver a recarregamentos e quedas de conexão.
+  useEffect(() => {
+    if (firstRender.current) { firstRender.current = false; return; }
+    setSavedAt(saveDraft(personId, rows));
+  }, [rows, personId]);
+  // Um rascunho antigo pode citar alguém que deixou de estar ativo: retira da seleção.
+  useEffect(() => {
+    if (isLoading || isError || people.length === 0) return;
+    const active = new Set(people.map((p) => p.id));
+    setRows((prev) => prev.some((row) => row.to_person_ids.some((id) => !active.has(id)))
+      ? prev.map((row) => ({ ...row, to_person_ids: row.to_person_ids.filter((id) => active.has(id)) }))
+      : prev);
+  }, [people, isLoading, isError]);
+  const draftCount = rows.filter(rowHasContent).length;
+  const discard = () => { clearDraft(personId); setSummary([]); setRows([newRow()]); };
   const { toast } = useToast();
   const mutation = useMutation({
     mutationFn: async (items: Row[]) => {
@@ -58,10 +80,16 @@ export default function BatchBiscoitosDialog({ personId }: { personId: string })
   const valid = rows.every((row) => row.to_person_ids.length > 0 && row.message.trim().length > 0 && row.message.length <= 500);
 
   return <Dialog open={open} onOpenChange={(value) => { if (!mutation.isPending) setOpen(value); }}>
-    <DialogTrigger asChild><Button variant="outline" className="gap-2"><Layers className="h-4 w-4" /> Envio em lote</Button></DialogTrigger>
+    <DialogTrigger asChild><Button variant="outline" className="gap-2"><Layers className="h-4 w-4" /> Envio em lote{draftCount > 0 && <Badge variant="secondary">Rascunho ({draftCount})</Badge>}</Button></DialogTrigger>
     <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto" onInteractOutside={(event) => { if (mutation.isPending) event.preventDefault(); }}>
       <DialogHeader><DialogTitle>Enviar biscoitos em lote</DialogTitle><DialogDescription>Até 20 mensagens diferentes. Cada mensagem marcada para #time será publicada separadamente, no formato habitual.</DialogDescription></DialogHeader>
       {summary.length > 0 && <div role="status" className="rounded-md border bg-muted p-3 text-sm space-y-1"><p className="font-medium">Resultado do lote</p>{summary.map((line, index) => <p key={index}>{line}</p>)}<p>Somente os envios que falharam permanecem preenchidos para revisão.</p></div>}
+      <div className="flex items-center justify-between gap-3 flex-wrap text-sm text-muted-foreground">
+        <p aria-live="polite">{savedAt === false ? "Não foi possível salvar o rascunho neste navegador." : draftHasContent(rows) && savedAt ? `Rascunho salvo automaticamente às ${new Date(savedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}. Ele fica guardado neste navegador até o envio.` : "O que você preencher é salvo automaticamente como rascunho."}</p>
+        {draftHasContent(rows) && <AlertDialog><AlertDialogTrigger asChild><Button variant="ghost" size="sm" disabled={mutation.isPending}>Descartar rascunho</Button></AlertDialogTrigger>
+          <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Descartar rascunho?</AlertDialogTitle><AlertDialogDescription>Todas as mensagens preenchidas e ainda não enviadas serão apagadas.</AlertDialogDescription></AlertDialogHeader>
+            <AlertDialogFooter><AlertDialogCancel>Manter rascunho</AlertDialogCancel><AlertDialogAction onClick={discard}>Descartar</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>}
+      </div>
       {isError && <p role="alert" className="text-destructive">Não foi possível carregar os colegas ativos.</p>}
       <fieldset disabled={mutation.isPending} className="space-y-4">
         {rows.map((row, index) => {

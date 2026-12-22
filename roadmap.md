@@ -31,4 +31,5 @@ Avisos preexistentes do banco sobre funções e proteção de senhas permanecem 
 ## Envio de biscoitos em lote
 - [x] Implementar até 20 mensagens diferentes para liderança/admin, preservando publicação individual e destinatários ativos.
 - [x] Testar limites, permissões e resultados parciais (12 testes Deno); formulário validado com dados simulados para gestor, admin e colaborador, sem notificações reais. Função verificada e implantada; rejeição de chamada sem credenciais válidas confirmada.
+- [x] Rascunho automático do lote no navegador (recarregar, queda de conexão, falha parcial, descarte): validado com dados simulados.
 - [ ] Confirmar envio autenticado real e publicação no #time: aguarda uso com conta real, pois o Supabase externo não permite gerar uma sessão de teste.
