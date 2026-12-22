@@ -1,8 +1,9 @@
 // kudos-send — registra um shout-out entre colegas, soma pontos e opcionalmente posta no canal Slack.
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { findRecentDuplicate, DEDUP_WINDOW_SECONDS, type KudoLike } from "./lib.ts";
 import { multiRecipientError, MULTI_RECIPIENT_MESSAGES, MAX_MULTI_RECIPIENTS } from "../_shared/kudos-rules.ts";
+import { batchSchema, canSendBatch, processBatch } from "./batch.ts";
 
 const SLACK_BOT_TOKEN = Deno.env.get("SLACK_BOT_TOKEN")!;
 const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
@@ -51,8 +52,7 @@ serve(async (req) => {
       });
     }
 
-    const admin = createClient(supabaseUrl, supabaseServiceKey);
-    const { data: prof } = await admin
+    const { data: prof } = await userClient
       .from("profiles").select("person_id").eq("user_id", userData.user.id).maybeSingle();
     if (!prof?.person_id) {
       return new Response(JSON.stringify({ error: "No linked person" }), {
@@ -62,6 +62,37 @@ serve(async (req) => {
     const fromPersonId = prof.person_id as string;
 
     const body = await req.json().catch(() => ({}));
+    const { data: from } = await userClient.from("people").select("nome, papel, ativo").eq("id", fromPersonId).maybeSingle();
+    if (!from?.ativo) {
+      return new Response(JSON.stringify({ error: "Somente perfis ativos podem enviar biscoitos." }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    const admin = createClient(supabaseUrl, supabaseServiceKey);
+    if (body && Object.prototype.hasOwnProperty.call(body, "items")) {
+      const { data: isAdmin, error: roleError } = await userClient.rpc("has_role", { _user_id: userData.user.id, _role: "admin" });
+      if (roleError || !canSendBatch(from.papel, isAdmin === true)) {
+        return new Response(JSON.stringify({ error: "Envio em lote disponível somente para liderança e admin." }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      const parsed = batchSchema.safeParse(body);
+      if (!parsed.success) {
+        return new Response(JSON.stringify({ error: "Revise o lote: até 20 mensagens, com 1 a 500 caracteres e até 10 destinatários por mensagem.", fields: parsed.error.flatten() }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      const results = await processBatch(parsed.data.items, async (item) => {
+        if (item.to_person_ids.includes(fromPersonId)) throw new Error("Você não pode enviar um biscoito para si mesmo.");
+        const response = await sendSingle(admin, fromPersonId, item, isAdmin === true ? { ...from, papel: "DIRETOR" } : from);
+        const data = await response.json();
+        if (!response.ok || data.error) throw new Error(data.error || "Falha ao enviar biscoito.");
+        return data;
+      });
+      return new Response(JSON.stringify({ ok: true, results }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    return await sendSingle(admin, fromPersonId, body, from);
+  } catch (err: any) {
+    console.error("kudos-send error:", err);
+    return new Response(JSON.stringify({ error: "Falha ao enviar biscoito. Tente novamente." }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+  }
+});
+
+async function sendSingle(admin: SupabaseClient<any>, fromPersonId: string, body: any, from: { nome: string; papel: string | null }) {
     const { to_person_id, to_person_ids, message, category = "teamwork", post_to_channel } = body || {};
 
     // Normaliza destinatários (aceita string única ou array)
@@ -83,8 +114,6 @@ serve(async (req) => {
       return new Response(JSON.stringify({ error: "invalid category" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
-    const { data: from } = await admin.from("people").select("nome, papel").eq("id", fromPersonId).maybeSingle();
-
     // Vários destinatários: Trabalho em equipe para todos; Entrega só para a liderança
     const multiError = multiRecipientError(category, from?.papel, recipients.length);
     if (multiError) {
@@ -98,6 +127,9 @@ serve(async (req) => {
       if (r.ativo) activeMap.set(r.id, { id: r.id, nome: r.nome });
     }
     const validRecipients = recipients.filter((id) => activeMap.has(id));
+    if (validRecipients.length !== recipients.length) {
+      return new Response(JSON.stringify({ error: "Um ou mais destinatários não existem ou estão inativos. Revise esta mensagem." }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
     if (validRecipients.length === 0) {
       return new Response(JSON.stringify({ error: "Recipients not found or inactive" }), { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
@@ -145,6 +177,7 @@ serve(async (req) => {
       await admin.rpc("award_points", { p_person_id: fromPersonId, p_points: 2, p_reason: "kudo_given", p_source_id: kudo.id });
     }
 
+    const failedRecipients = validRecipients.filter((id) => !insertedKudos.some((k) => k.to_person_id === id) && !dedupedRecipients.includes(id));
     if (insertedKudos.length === 0 && dedupedKudos.length === 0) {
       return new Response(JSON.stringify({ error: "insert failed" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
@@ -157,26 +190,36 @@ serve(async (req) => {
         kudos: dedupedKudos,
         count: 0,
         deduped_count: dedupedKudos.length,
+        failed_recipients: failedRecipients,
       }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
 
+    let channelError: string | undefined;
     if (channelToPost) {
+      try {
       const postedRecipients = insertedKudos
         .map((k) => k.to_person_id as string)
         .filter((id) => id);
       const names = postedRecipients.map((id) => activeMap.get(id)?.nome).filter(Boolean) as string[];
       if (names.length === 1) {
-        await postToChannel(channelToPost, from?.nome || "Alguém", names[0], category, trimmedMessage);
+        const posted = await postToChannel(channelToPost, from?.nome || "Alguém", names[0], category, trimmedMessage);
+        if (!posted.ok) channelError = "Biscoito registrado, mas não publicado no #time.";
       } else if (names.length > 1) {
         const label = CATEGORY_LABEL[category] || "🎉";
         const listed = names.map((n) => `*${n}*`).join(", ");
         const text = `${label} *${from?.nome || "Alguém"}* deu um biscoito para ${listed}\n> ${trimmedMessage}`;
-        await fetch("https://slack.com/api/chat.postMessage", {
+        const posted = await fetch("https://slack.com/api/chat.postMessage", {
           method: "POST",
           headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}`, "Content-Type": "application/json" },
           body: JSON.stringify({ channel: channelToPost, text }),
-        }).catch((e) => console.warn("[kudos batch post]", e));
+        });
+        const postedData = await posted.json();
+        if (!postedData.ok) channelError = "Biscoito registrado, mas não publicado no #time.";
+      }
+      } catch (error) {
+        console.warn("[kudos channel post]", error);
+        channelError = "Biscoito registrado, mas não publicado no #time.";
       }
     }
 
@@ -184,8 +227,9 @@ serve(async (req) => {
     if (insertedKudos.length > 0) {
       const ids = insertedKudos.map((k) => k.id);
       const payload = ids.length === 1 ? { kudo_id: ids[0] } : { kudo_ids: ids };
-      admin.functions.invoke("kudos-notify-managers", { body: payload })
+      const notification = admin.functions.invoke("kudos-notify-managers", { body: payload })
         .catch((e: any) => console.error("[kudos-send] notify invoke failed", e?.message));
+      (globalThis as any).EdgeRuntime?.waitUntil(notification);
     }
 
     return new Response(JSON.stringify({
@@ -193,12 +237,10 @@ serve(async (req) => {
       kudos: insertedKudos,
       count: insertedKudos.length,
       deduped_count: dedupedKudos.length,
+      failed_recipients: failedRecipients,
+      channel_error: channelError,
       deduped: dedupedKudos.length > 0 && insertedKudos.length === 0,
     }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
-  } catch (err: any) {
-    console.error("kudos-send error:", err);
-    return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-  }
-});
+}

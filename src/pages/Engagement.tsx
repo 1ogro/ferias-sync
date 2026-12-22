@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Header } from "@/components/Header";
 import { useAuth } from "@/hooks/useAuth";
 import LeadershipShareCard from "@/components/engagement/LeadershipShareCard";
+import BatchBiscoitosDialog from "@/components/engagement/BatchBiscoitosDialog";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -532,7 +533,10 @@ export default function Engagement() {
             <h1 className="text-2xl font-bold flex items-center gap-2"><Sparkles className="h-6 w-6 text-primary" /> Engajamento do Time</h1>
             <p className="text-muted-foreground">Reconheça colegas, ganhe pontos e acompanhe a vibe do time.</p>
           </div>
-          <GiveKudosDialog personId={person?.id} fromName={person?.nome} papel={person?.papel} />
+          <div className="flex flex-wrap justify-end gap-2">
+            {person?.id && (person.is_admin || ["GESTOR", "GERENTE", "DIRETOR"].includes(person.papel)) && <BatchBiscoitosDialog personId={person.id} />}
+            <GiveKudosDialog personId={person?.id} fromName={person?.nome} papel={person?.papel} />
+          </div>
         </div>
 
 
